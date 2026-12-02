@@ -54,7 +54,7 @@ The build prints the size of each removal. The workflow builds it on every push 
 the one tag `blender-5.2.3-slim` (never `blender-5.2.3` or `latest`), after the same tests as the full image, and
 writes each layer's compressed size in the run's summary. Then, as evidence beyond the tests, it renders
 `ac-selftest`'s EEVEE frame on Mesa's software OpenGL in both images (`tests/eevee-software.sh`: a throwaway
-container puts Mesa's EGL back for itself) and checks the two pictures are the same.
+container puts Mesa's EGL back for itself) and checks the two pictures are the same, pixel for pixel.
 
 ## Running it
 

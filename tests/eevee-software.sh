@@ -8,7 +8,8 @@
 # throwaway container here first puts Mesa's back for itself (dpkg-divert --remove); the images stay as they are.
 # The frame is ac-selftest's (a lit, glossy monkey at 256x256, 64 samples, `ac-selftest opengl`), which says FAIL
 # here as it must for a software renderer: what counts is that Blender drew a real picture, and that it is the
-# reference's, byte for byte. Both containers render at once.
+# reference's, pixel for pixel (decoded by the image's ffmpeg to 16-bit RGBA). The PNG files themselves differ:
+# Blender writes the date, time and render time into each one's metadata, which this lists. Both render at once.
 set -euo pipefail
 
 image=${1:?usage: tests/eevee-software.sh <image> [<reference image>]}
@@ -92,8 +93,28 @@ if [ -n "$reference" ]; then
     show_logs reference
     fail "the reference ($reference) didn't render, so there is nothing to compare with"
   fi
-  a=$(sha256sum < "$out/image/opengl.png" | cut -d' ' -f1)
-  b=$(sha256sum < "$out/reference/opengl.png" | cut -d' ' -f1)
-  [ "$a" = "$b" ] || fail "the frame differs from the reference's ($a vs $b)"
-  ok "the same EEVEE frame as $reference, byte for byte (sha256 $a)"
+  # The PNG text chunks that differ (Blender's stamp metadata: Date, Time, RenderTime, ...).
+  python3 - "$out/image/opengl.png" "$out/reference/opengl.png" <<'PY'
+import struct, sys
+def text(path):
+    data, keys = open(path, "rb").read()[8:], {}
+    while len(data) >= 12:
+        n, kind = struct.unpack(">I4s", data[:8])
+        body, data = data[8:8 + n], data[12 + n:]
+        if kind in (b"tEXt", b"iTXt"):
+            k, v = body.split(b"\0", 1)
+            keys[k.decode("latin-1")] = v.split(b"\0")[-1].decode("utf-8", "replace") if kind == b"iTXt" else v.decode("latin-1")
+    return keys
+a, b = text(sys.argv[1]), text(sys.argv[2])
+diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+print("     PNG metadata that differs: " + (", ".join(f"{k} ({a.get(k)!r} vs {b.get(k)!r})" for k in diff) or "none"))
+PY
+  pixels() {
+    docker run --rm --entrypoint /bin/bash -v "$out/$1:/in:ro" "$image" \
+      -c 'ffmpeg -v error -i /in/opengl.png -f rawvideo -pix_fmt rgba64le - | sha256sum | cut -d" " -f1'
+  }
+  a=$(pixels image)
+  b=$(pixels reference)
+  if [ -z "$a" ] || [ "$a" != "$b" ]; then fail "the frame's pixels differ from the reference's ($a vs $b)"; fi
+  ok "the same EEVEE frame as $reference, pixel for pixel (sha256 of the decoded RGBA: $a)"
 fi
