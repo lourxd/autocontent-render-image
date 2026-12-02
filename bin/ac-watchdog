@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Never leave a pod working or billing silently (the owner's rule 2): this is the pod's own last line of defence,
+# for when the Mac that started a render is gone (asleep, offline, crashed) and can't end the pod itself.
+#
+# ac-start runs it in the background at boot. Every AC_WATCHDOG_INTERVAL seconds (30) it looks at two things:
+#   - /root/ac/heartbeat, which the Mac touches at least every minute while it works. When the last touch is older
+#     than AC_IDLE_MINUTES (15), counted from boot until the first heartbeat, the Mac is taken to be gone.
+#     The file's change time is what counts: the kernel sets it from the pod's own clock at every touch, so the
+#     Mac's clock (or an mtime copied by rsync) doesn't matter.
+#   - how long the pod has lived (from /root/ac/booted, the first boot of its disk). At AC_MAX_HOURS (8) it ends,
+#     heartbeat or not.
+# Then it stops the work (the render's process group from /root/ac/run.pid, and any Blender left), and terminates
+# the pod: `runpodctl pod delete $RUNPOD_POD_ID`, then RunPod's REST API itself (v2, then v1) if runpodctl fails.
+# Both use RUNPOD_API_KEY, the pod-scoped key RunPod gives every pod; it is never printed. If nothing works it
+# says so and tries again every minute; if the pod is still up 5 minutes after a termination that went through, it
+# asks again. If the heartbeat comes back first (the Mac returned), it goes back to watching.
+#
+# Everything it does goes to /root/ac/watchdog.log and to stdout (the pod's log). AC_WATCHDOG=0 turns it off.
+# For tests only: AC_WATCHDOG_INTERVAL (seconds), RUNPOD_API_URL (runpodctl's own override of the v2 base URL,
+# which the REST fallback follows too) and AC_RUNPOD_REST_URL (the v1 base URL).
+
+set -uo pipefail
+export TZ=UTC
+
+AC=/root/ac
+LOG=$AC/watchdog.log
+HEARTBEAT=$AC/heartbeat
+mkdir -p "$AC"
+
+log() {
+  printf '[ac-watchdog] %s\n' "$*"
+  printf '%(%FT%TZ)T %s\n' -1 "$*" >> "$LOG"
+}
+now() { printf '%(%s)T' -1; }
+dur() {
+  local s=$1
+  if [ "$s" -ge 3600 ]; then printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60))
+  elif [ "$s" -ge 60 ]; then printf '%dm%02ds' $((s / 60)) $((s % 60))
+  else printf '%ds' "$s"; fi
+}
+# Seconds in a positive number of minutes or hours ("15", "0.5"); nothing when it isn't one.
+seconds() {
+  awk -v v="$1" -v unit="$2" 'BEGIN { if (v ~ /^[0-9]+([.][0-9]+)?$/ && v * unit >= 1) printf "%d\n", v * unit + 0.5 }'
+}
+
+case "${AC_WATCHDOG:-1}" in
+  0 | false | False | FALSE | no | No | NO | off | Off | OFF) log "off (AC_WATCHDOG=$AC_WATCHDOG)"; exit 0 ;;
+esac
+
+idle_limit=$(seconds "${AC_IDLE_MINUTES:-15}" 60)
+if [ -z "$idle_limit" ]; then
+  log "AC_IDLE_MINUTES='${AC_IDLE_MINUTES:-}' isn't a positive number of minutes: using 15"
+  idle_limit=900
+fi
+max_age=$(seconds "${AC_MAX_HOURS:-8}" 3600)
+if [ -z "$max_age" ]; then
+  log "AC_MAX_HOURS='${AC_MAX_HOURS:-}' isn't a positive number of hours: using 8"
+  max_age=28800
+fi
+interval=${AC_WATCHDOG_INTERVAL:-30}
+[[ $interval =~ ^[1-9][0-9]*$ ]] || interval=30
+
+booted=$(cat "$AC/booted" 2>/dev/null)
+if ! [[ $booted =~ ^[0-9]+$ ]]; then
+  booted=$(now)
+  printf '%s\n' "$booted" > "$AC/booted"
+fi
+
+pod=${RUNPOD_POD_ID:-}
+key=${RUNPOD_API_KEY:-}
+api_v2=${RUNPOD_API_URL:-https://api.runpod.io/v2}
+api_v1=${AC_RUNPOD_REST_URL:-https://rest.runpod.io/v1}
+if [ -n "$key" ]; then key_state="set"; else key_state="<RUNPOD_API_KEY unset>"; fi
+log "watching: ends the pod after $(dur "$idle_limit") without a heartbeat (from boot until the first one)" \
+  "or after $(dur "$max_age") of life; pod ${pod:-<RUNPOD_POD_ID unset>}, API key $key_state"
+[ -z "$pod" ] && log "warning: without RUNPOD_POD_ID this watchdog can stop the work but not end the pod"
+
+# Never let the key reach a log.
+scrub() {
+  local text=$1
+  [ -n "$key" ] && text=${text//"$key"/<key>}
+  printf '%s' "$text" | tr '\n' ' ' | cut -c1-400
+}
+
+# The render's process group (its pgid is in /root/ac/run.pid), then any Blender left: TERM, and KILL 5 s later.
+stop_work() {
+  local pgid="" mine stopped=0
+  [ -f "$AC/run.pid" ] && pgid=$(tr -dc '0-9' < "$AC/run.pid")
+  mine=$(ps -o pgid= -p $$ 2>/dev/null | tr -dc '0-9')
+  if [ -n "$pgid" ] && [ "$pgid" -gt 1 ] && [ "$pgid" != "$mine" ] && kill -0 -- "-$pgid" 2>/dev/null; then
+    log "stopping the render (process group $pgid)"
+    kill -TERM -- "-$pgid" 2>/dev/null
+    stopped=1
+  else
+    pgid=""
+  fi
+  if pgrep -x blender >/dev/null; then
+    log "stopping Blender ($(pgrep -x blender | wc -l) processes)"
+    pkill -TERM -x blender
+    stopped=1
+  fi
+  [ "$stopped" = 0 ] && { log "nothing was running"; return; }
+  sleep 5
+  [ -n "$pgid" ] && kill -KILL -- "-$pgid" 2>/dev/null
+  pkill -KILL -x blender 2>/dev/null
+  if pgrep -x blender >/dev/null; then log "warning: Blender is still running"; fi
+}
+
+# DELETE on one REST URL; true on a 2xx. The key goes to curl on stdin, never on its command line.
+rest_delete() {
+  local url=$1 code body
+  body=$(mktemp)
+  code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 30 -X DELETE -H @- "$url" 2>&1 \
+    <<<"Authorization: Bearer $key")
+  log "DELETE $url: HTTP $(scrub "$code") $(scrub "$(head -c 300 "$body" 2>/dev/null)")"
+  rm -f "$body"
+  [[ $code =~ ^2[0-9][0-9]$ ]]
+}
+
+terminate() {
+  local out code
+  if [ -z "$pod" ]; then
+    log "can't end the pod: RUNPOD_POD_ID isn't set"
+    return 1
+  fi
+  if command -v runpodctl >/dev/null; then
+    out=$(RUNPOD_NO_UPDATE_CHECK=1 timeout 60 runpodctl pod delete "$pod" 2>&1)
+    code=$?
+    log "runpodctl pod delete $pod: exit $code $(scrub "$out")"
+    if [ "$code" = 0 ]; then
+      log "termination requested through runpodctl"
+      return 0
+    fi
+  fi
+  if [ -z "$key" ]; then
+    log "can't call RunPod's REST API: RUNPOD_API_KEY isn't set"
+    return 1
+  fi
+  if rest_delete "$api_v2/pods/$pod"; then
+    log "termination requested through the REST API (v2)"
+    return 0
+  fi
+  if rest_delete "$api_v1/pods/$pod"; then
+    log "termination requested through the REST API (v1)"
+    return 0
+  fi
+  return 1
+}
+
+triggered=0
+next_try=0
+seen=""
+last_status=$(now)
+while :; do
+  t=$(now)
+  last=$booted
+  touched=$(stat -c %Z "$HEARTBEAT" 2>/dev/null || true)
+  if [[ $touched =~ ^[0-9]+$ ]]; then
+    if [ -z "$seen" ]; then log "first heartbeat"; fi
+    seen=1
+    [ "$touched" -gt "$last" ] && last=$touched
+  fi
+  idle=$((t - last))
+  age=$((t - booted))
+
+  reason=""
+  if [ "$age" -ge "$max_age" ]; then
+    reason="the pod has lived $(dur "$age") (AC_MAX_HOURS=${AC_MAX_HOURS:-8})"
+  elif [ "$idle" -ge "$idle_limit" ]; then
+    if [ -n "$seen" ]; then
+      reason="no heartbeat for $(dur "$idle") (AC_IDLE_MINUTES=${AC_IDLE_MINUTES:-15})"
+    else
+      reason="no heartbeat at all in $(dur "$idle") since boot (AC_IDLE_MINUTES=${AC_IDLE_MINUTES:-15})"
+    fi
+  fi
+
+  if [ -n "$reason" ]; then
+    if [ "$triggered" = 0 ]; then
+      log "ending the pod: $reason"
+      triggered=1
+      stop_work
+    fi
+    if [ "$(now)" -ge "$next_try" ]; then
+      if terminate; then
+        next_try=$(($(now) + 300))
+      else
+        log "COULD NOT END THE POD: it is still billing. Trying again in a minute."
+        next_try=$(($(now) + 60))
+      fi
+    fi
+  elif [ "$triggered" = 1 ]; then
+    log "the heartbeat is back: watching again"
+    triggered=0
+    next_try=0
+  elif [ $((t - last_status)) -ge 600 ]; then
+    if [ -n "$seen" ]; then last_seen="$(dur "$idle") ago"; else last_seen="never"; fi
+    log "up $(dur "$age"), last heartbeat $last_seen"
+    last_status=$t
+  fi
+  sleep "$interval"
+done

@@ -1,0 +1,36 @@
+autocontent-render (ghcr.io/lourxd/autocontent-render)
+https://github.com/lourxd/autocontent-render-image
+
+This repository's own files (the Dockerfile, bin/, sshd/, tests/, the workflow) are under the MIT licence: see
+LICENSE. The container image built from them also carries the software below, unmodified, each under its own
+licence. Nothing in the image is a modified version of any of it.
+
+
+Blender 5.2.3
+  Licence:  GNU General Public License, version 3 or later (GPL-3.0-or-later) for Blender as a whole; its notice
+            is /opt/blender/copyright.txt, and the licences of the libraries it bundles are in /opt/blender/license/
+            (license.md lists them).
+  Binary:   https://download.blender.org/release/Blender5.2/blender-5.2.3-linux-x64.tar.xz
+            SHA-256 78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec
+            (as published in https://download.blender.org/release/Blender5.2/blender-5.2.3.sha256)
+  Source:   https://download.blender.org/source/blender-5.2.3.tar.xz
+            https://projects.blender.org/blender/blender (tag v5.2.3)
+            The bundled libraries' sources are listed in the Blender source, in
+            build_files/build_environment/cmake/versions.cmake.
+  Installed at /opt/blender.
+
+runpodctl 3.1.1 (RunPod)
+  Licence:  GNU General Public License, version 3 (GPL-3.0): https://github.com/runpod/runpodctl/blob/v3.1.1/LICENSE
+  Binary:   https://github.com/runpod/runpodctl/releases/download/v3.1.1/runpodctl-linux-amd64
+            SHA-256 ae0a2e5ff723c8fceb609e7120dfcaa4d681bf3015adc74141812a21f2bb9486
+            (as published in the release's checksums_3.1.1_sha256.txt)
+  Source:   https://github.com/runpod/runpodctl/tree/v3.1.1
+  Installed at /usr/local/bin/runpodctl.
+
+Ubuntu 24.04 LTS and its packages
+  The base image (ubuntu:24.04) and the packages installed on it from Ubuntu's archive: among them ffmpeg and its
+  libraries (built by Ubuntu under the GPL, GPL-2.0-or-later), OpenSSH, Python 3.12, PyYAML, NumPy, rsync, curl,
+  tini, libglvnd, the Vulkan loader and tools, and the X11 client libraries.
+  Licences: each package's copyright and licence is in /usr/share/doc/<package>/copyright in the image.
+  Source:   Ubuntu's archive: `apt-get source <package>` on Ubuntu 24.04, or https://launchpad.net/ubuntu/+source/<package>.
+            `dpkg -l` in the image lists every package and its version.

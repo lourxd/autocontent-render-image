@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Writes the NVIDIA driver's EGL and Vulkan vendor files when the container runtime mounted the driver's libraries
+# but not the files that point glvnd and the Vulkan loader at them (the same logic as setup_pod.sh, step 3, in
+# Auto Content's scripts/remote). Without them EEVEE finds no GPU: glvnd never loads libEGL_nvidia, and the Vulkan
+# loader never loads the driver's Vulkan, which lives in libGLX_nvidia.
+#
+# ac-start runs it at boot, ac-selftest before it tests; running it again changes nothing. The libraries only come
+# with NVIDIA_DRIVER_CAPABILITIES including «graphics» (the image's default is «all»).
+
+set -uo pipefail
+
+say() { printf '[ac] %s\n' "$*"; }
+
+# The linker cache as a string: `ldconfig -p | grep -q` can lose a match to SIGPIPE under pipefail.
+cache=$(ldconfig -p 2>/dev/null || true)
+
+if [[ $cache == *libEGL_nvidia.so.0* ]] && [ ! -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+  mkdir -p /usr/share/glvnd/egl_vendor.d
+  printf '{\n  "file_format_version" : "1.0.0",\n  "ICD" : { "library_path" : "libEGL_nvidia.so.0" }\n}\n' \
+    > /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+  say "wrote /usr/share/glvnd/egl_vendor.d/10_nvidia.json (the EGL library was there, its vendor file wasn't)"
+fi
+
+if [[ $cache == *libGLX_nvidia.so.0* ]] && [ ! -f /etc/vulkan/icd.d/nvidia_icd.json ] \
+   && [ ! -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+  drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null || true)
+  drv=${drv%%$'\n'*}
+  mkdir -p /etc/vulkan/icd.d
+  printf '{\n  "file_format_version" : "1.0.1",\n  "ICD": { "library_path": "libGLX_nvidia.so.0", "api_version" : "1.3" }\n}\n' \
+    > /etc/vulkan/icd.d/nvidia_icd.json
+  say "wrote /etc/vulkan/icd.d/nvidia_icd.json for driver ${drv:-?}"
+fi
+
+exit 0

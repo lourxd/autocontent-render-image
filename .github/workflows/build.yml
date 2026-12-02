@@ -1,0 +1,85 @@
+# Builds ghcr.io/lourxd/autocontent-render for linux/amd64, tests it, and pushes it: on main and on v* tags (tags
+# blender-<version>, latest, blender-<version>-<commit>, and the git tag's name). Pull requests build and test only.
+# Nothing is pushed unless every test passed. The only credential is the workflow's own GITHUB_TOKEN.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/lourxd/autocontent-render
+  TEST_TAG: autocontent-render:test
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the scripts
+        run: |
+          scripts=(bin/ac-start bin/ac-watchdog bin/ac-nvidia-files tests/smoke.sh tests/inside-image.sh tests/container.sh)
+          for f in "${scripts[@]}"; do bash -n "$f"; done
+          python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/ac-selftest tests/fake_runpod.py
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck --version | sed -n 2p
+          shellcheck "${scripts[@]}"
+
+      - name: Build
+        run: |
+          docker buildx build --load --pull --provenance=false --sbom=false --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "$TEST_TAG" .
+          docker image inspect -f '{{.Size}}' "$TEST_TAG" | awk '{printf "image size, uncompressed: %.0f MB\n", $1 / 1e6}'
+
+      - name: Smoke tests (blender --version, python3 yaml, ffmpeg -version, sshd -t, ...)
+        run: tests/smoke.sh "$TEST_TAG"
+
+      - name: Container tests (sshd, ready, watchdog)
+        run: tests/container.sh "$TEST_TAG"
+
+      - name: Push to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          blender=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile)
+          tags=("blender-$blender" latest "blender-$blender-${GITHUB_SHA::7}")
+          if [[ $GITHUB_REF == refs/tags/* ]]; then tags+=("${GITHUB_REF#refs/tags/}"); fi
+          : > push.log
+          for t in "${tags[@]}"; do
+            docker tag "$TEST_TAG" "$IMAGE:$t"
+            docker push "$IMAGE:$t" | tee -a push.log
+          done
+          digest=$(grep -m 1 -o 'digest: sha256:[0-9a-f]*' push.log)
+          digest=${digest#digest: }
+          manifest=$(docker buildx imagetools inspect --raw "$IMAGE@$digest")
+          if jq -e '.manifests' >/dev/null <<<"$manifest"; then
+            amd64=$(jq -r 'first(.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")) | .digest' <<<"$manifest")
+            manifest=$(docker buildx imagetools inspect --raw "$IMAGE@$amd64")
+          fi
+          compressed=$(jq '[.layers[].size] | add' <<<"$manifest")
+          uncompressed=$(docker image inspect -f '{{.Size}}' "$TEST_TAG")
+          {
+            echo "### $IMAGE"
+            echo
+            echo "- digest: \`$digest\`"
+            echo "- tags: ${tags[*]}"
+            echo "- size: $((compressed / 1000000)) MB compressed (what a pod downloads), $((uncompressed / 1000000)) MB unpacked"
+            echo "- pull: \`docker pull $IMAGE@$digest\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

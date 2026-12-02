@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""ac-selftest: does this machine render EEVEE on its NVIDIA GPU, and with which GPU backend?
+
+The image's port of the self-test in Auto Content's scripts/remote/setup_pod.sh (Phase 0). It renders one EEVEE
+frame of a lit, glossy scene at 256x256 with each GPU backend (default, vulkan, opengl, or the ones named on the
+command line), each in a fresh Blender, sampling nvidia-smi while it renders. A backend passes when Blender rendered
+a real picture, its GPU is NVIDIA's (gpu.platform's vendor and renderer) and nothing says Mesa, llvmpipe, softpipe,
+lavapipe or swrast. A software renderer would draw the picture too, only far slower: it never passes.
+
+    ac-selftest              # default, vulkan and opengl
+    ac-selftest vulkan       # one backend
+
+Progress goes to stderr and a JSON summary to stdout. The logs, pictures and nvidia-smi samples stay in
+/root/ac/selftest (AC_SELFTEST_DIR); each Blender gets AC_SELFTEST_TIMEOUT seconds (300). BLENDER names the Blender
+to test (/opt/blender/blender). Exit status: 0 when at least one backend passes, 1 otherwise.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+BLENDER = os.environ.get("BLENDER", "/opt/blender/blender")
+OUT = Path(os.environ.get("AC_SELFTEST_DIR", "/root/ac/selftest"))
+TIMEOUT = int(os.environ.get("AC_SELFTEST_TIMEOUT", "300"))
+BACKENDS = ("default", "vulkan", "opengl")
+SOFTWARE = re.compile(r"llvmpipe|softpipe|lavapipe|swrast|mesa", re.I)
+LIBRARIES = ("libEGL_nvidia.so.0", "libGLX_nvidia.so.0", "libnvidia-glcore.so", "libnvidia-eglcore.so",
+             "libnvidia-glvkspirv.so")
+VENDOR_FILES = ("/usr/share/glvnd/egl_vendor.d/10_nvidia.json", "/etc/vulkan/icd.d/nvidia_icd.json",
+                "/usr/share/vulkan/icd.d/nvidia_icd.json")
+
+# The scene, as setup_pod.sh has it.
+SCENE = r'''
+# One EEVEE frame of a lit, glossy scene at 256x256, then what Blender's GPU module says it ran on.
+import bpy, gpu, json, os, sys, time
+out = sys.argv[sys.argv.index("--") + 1]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+sc = bpy.context.scene
+sc.render.engine = "BLENDER_EEVEE"
+sc.render.resolution_x = sc.render.resolution_y = 256
+sc.render.resolution_percentage = 100
+sc.eevee.taa_render_samples = 64
+try:
+    sc.eevee.use_raytracing = True
+except Exception:
+    pass
+sc.render.image_settings.file_format = "PNG"
+sc.render.filepath = out
+bpy.ops.mesh.primitive_monkey_add(location=(0, 0, 0))
+bpy.ops.object.shade_smooth()
+mat = bpy.data.materials.new("m"); mat.use_nodes = True
+bsdf = mat.node_tree.nodes.get("Principled BSDF")
+if bsdf:
+    bsdf.inputs["Base Color"].default_value = (0.8, 0.25, 0.1, 1)
+    bsdf.inputs["Roughness"].default_value = 0.25
+bpy.context.object.data.materials.append(mat)
+bpy.ops.mesh.primitive_plane_add(size=10, location=(0, 0, -1))
+bpy.ops.object.light_add(type="SUN", location=(2, -2, 5)); bpy.context.object.data.energy = 4
+bpy.ops.object.camera_add(location=(0, -4, 1.2), rotation=(1.35, 0, 0)); sc.camera = bpy.context.object
+world = bpy.data.worlds.new("w"); sc.world = world; world.use_nodes = True
+bg = world.node_tree.nodes.get("Background")
+if bg:
+    bg.inputs["Color"].default_value = (0.2, 0.3, 0.5, 1)
+t0 = time.time()
+bpy.ops.render.render(write_still=True)
+dt = time.time() - t0
+info = {"render_s": round(dt, 2)}
+for k, f in (("backend", "backend_type_get"), ("vendor", "vendor_get"), ("renderer", "renderer_get"), ("version", "version_get"), ("device", "device_type_get")):
+    try:
+        info[k] = str(getattr(gpu.platform, f)())
+    except Exception as e:
+        info[k] = f"<{type(e).__name__}: {e}>"
+# What the picture holds: a black or flat frame means nothing was really drawn.
+img = bpy.data.images.load(out)
+px = list(img.pixels[:])
+lum = [0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2] for i in range(0, len(px), 4)]
+mean = sum(lum) / len(lum)
+var = sum((x - mean) ** 2 for x in lum) / len(lum)
+info.update(mean=round(mean, 4), stddev=round(var ** 0.5, 4), size=list(img.size))
+print("SELFTEST " + json.dumps(info), flush=True)
+'''
+
+
+def say(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def output(cmd, timeout=30):
+    """What a command printed (stdout and stderr), or "" when it isn't there or didn't finish."""
+    try:
+        done = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              timeout=timeout)
+        return done.stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def capabilities():
+    """NVIDIA_DRIVER_CAPABILITIES as the container got it. SSH sessions don't get the container's variables, so
+    when this one has none it reads PID 1's."""
+    value = os.environ.get("NVIDIA_DRIVER_CAPABILITIES")
+    if value is not None:
+        return value
+    try:
+        for item in Path("/proc/1/environ").read_bytes().split(b"\0"):
+            if item.startswith(b"NVIDIA_DRIVER_CAPABILITIES="):
+                return item.split(b"=", 1)[1].decode(errors="replace")
+    except OSError:
+        pass
+    return None
+
+
+class Sampler(threading.Thread):
+    """nvidia-smi every half second while Blender runs: each GPU's load and memory, and the peak load."""
+
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.path = path
+        self.done = threading.Event()
+        self.peak = None
+
+    def run(self):
+        query = ["nvidia-smi", "--query-gpu=timestamp,index,utilization.gpu,memory.used",
+                 "--format=csv,noheader,nounits"]
+        with open(self.path, "w") as f:
+            while not self.done.is_set():
+                for row in output(query, timeout=5).splitlines():
+                    f.write(row + "\n")
+                    cells = [c.strip() for c in row.split(",")]
+                    if len(cells) >= 3 and cells[2].isdigit():
+                        self.peak = max(self.peak or 0, int(cells[2]))
+                f.flush()
+                self.done.wait(0.5)
+
+
+def render(backend, scene):
+    """One backend in a fresh Blender: its verdict, the reasons for a FAIL, notes, and what the GPU module said."""
+    log, png, smi = OUT / f"{backend}.log", OUT / f"{backend}.png", OUT / f"{backend}.nvidia-smi.csv"
+    png.unlink(missing_ok=True)
+    cmd = [BLENDER, "-b", "--factory-startup", "-noaudio"]
+    if backend != "default":
+        cmd += ["--gpu-backend", backend]
+    cmd += ["--debug-gpu", "-P", str(scene), "--", str(png)]
+    sampler = Sampler(smi)
+    sampler.start()
+    started = time.time()
+    with open(log, "w") as f:
+        try:
+            # Its own process group, so a timeout also ends whatever Blender started (shader compilers).
+            proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            proc, code = None, f"can't start {BLENDER}: {e}"
+        if proc:
+            try:
+                code = proc.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                code = f"timed out after {TIMEOUT} s"
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                proc.wait()
+    seconds = round(time.time() - started, 1)
+    sampler.done.set()
+    sampler.join(10)
+
+    text = log.read_text(errors="replace") if log.exists() else ""
+    info = None
+    for line in text.splitlines():
+        if line.startswith("SELFTEST "):
+            try:
+                info = json.loads(line[len("SELFTEST "):])
+            except ValueError:
+                pass
+    why, notes = [], []
+    if code != 0:
+        why.append(f"Blender exited {code}" if isinstance(code, int) else str(code))
+    if info is None:
+        why.append("no SELFTEST line (it didn't render)")
+    if not (png.exists() and png.stat().st_size > 0):
+        why.append("no picture")
+    if info:
+        gpu = f"{info.get('vendor', '')} | {info.get('renderer', '')}"
+        if "nvidia" not in gpu.lower():
+            why.append(f"GPU module says: {gpu}")
+        if SOFTWARE.search(gpu):
+            why.append(f"software renderer: {gpu}")
+        if not info.get("stddev", 0) > 0.01:
+            why.append("the picture is flat (nothing drawn)")
+    mentioned = sorted({m.lower() for m in SOFTWARE.findall(text)})
+    if mentioned:
+        why.append("the log mentions: " + ", ".join(mentioned))
+    if "nvidia" not in text.lower():
+        notes.append("the log itself never names NVIDIA")
+    return {
+        "verdict": "FAIL" if why else "PASS",
+        "exit": code,
+        "seconds": seconds,
+        "gpu_module": info,
+        "peak_gpu_percent": sampler.peak,
+        "why": why,
+        "notes": notes,
+        "log": str(log),
+        "picture": str(png) if png.exists() else None,
+    }
+
+
+def main():
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__.strip())
+        return 0
+    wrong = [a for a in args if a not in BACKENDS]
+    if wrong:
+        say(f"unknown backend {', '.join(wrong)}: choose from {', '.join(BACKENDS)}")
+        return 2
+    backends = args or list(BACKENDS)
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    # What the container got from the driver, after writing any vendor file the runtime left out.
+    fixed = output(["/usr/local/bin/ac-nvidia-files"]).strip()
+    if fixed:
+        say(fixed)
+    caps = capabilities()
+    visible = os.environ.get("NVIDIA_VISIBLE_DEVICES")
+    smi = output(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"])
+    gpus = [line.strip() for line in smi.splitlines() if line.strip() and "," in line]
+    cache = output(["ldconfig", "-p"])
+    libraries = {lib: lib in cache for lib in LIBRARIES}
+    vendor_files = {path: os.path.isfile(path) for path in VENDOR_FILES}
+    vulkan = [line.strip() for line in output(["vulkaninfo", "--summary"]).splitlines()
+              if re.search(r"deviceName|driverName|apiVersion", line)][:6]
+    version = output([BLENDER, "--version"]).strip()
+    blender = next((line for line in version.splitlines() if line.startswith("Blender ")), version[:200] or None)
+    with open(OUT / "driver.txt", "w") as f:
+        f.write(f"NVIDIA_DRIVER_CAPABILITIES={caps if caps is not None else '<unset>'}\n")
+        f.write(f"NVIDIA_VISIBLE_DEVICES={visible if visible is not None else '<unset>'}\n")
+        f.write("\n".join(gpus or ["nvidia-smi failed"]) + "\n")
+        for lib, found in libraries.items():
+            f.write(f"{'found  ' if found else 'MISSING'} {lib}\n")
+        for path, found in vendor_files.items():
+            f.write(f"{'found ' if found else 'absent'} {path}\n")
+        f.write("\n".join(vulkan) + "\n")
+    say(f"{blender or f'no Blender at {BLENDER}'} · {'; '.join(gpus) or 'no NVIDIA GPU (nvidia-smi failed)'} · "
+        f"NVIDIA_DRIVER_CAPABILITIES={caps if caps is not None else '<unset>'}")
+    if not re.search(r"(^|,)\s*(all|graphics)\s*(,|$)", caps or ""):
+        say("warning: NVIDIA_DRIVER_CAPABILITIES needs 'all' (or to include 'graphics') when the pod is created; "
+            "without it EEVEE most likely fails or falls back to software")
+
+    scene = OUT / "selftest.py"
+    scene.write_text(SCENE.lstrip())
+    results = {}
+    for backend in backends:
+        say(f"-- {backend} ...")
+        r = results[backend] = render(backend, scene)
+        g = r["gpu_module"] or {}
+        say(f"{r['verdict']}  {backend}  {r['seconds']} s"
+            + (f"  render {g.get('render_s')} s  {g.get('vendor')} | {g.get('renderer')}" if g else "")
+            + (f"  peak GPU {r['peak_gpu_percent']}%" if r["peak_gpu_percent"] is not None else "")
+            + (f"  ({'; '.join(r['why'])})" if r["why"] else ""))
+
+    passed = [b for b in backends if results[b]["verdict"] == "PASS"]
+    summary = {
+        "pass": bool(passed),
+        "passed": passed,
+        # Phase 0 found Vulkan fastest; the cloud render uses it (--gpu-backend vulkan).
+        "use": "vulkan" if "vulkan" in passed else (passed[0] if passed else None),
+        "blender": blender,
+        "gpus": gpus,
+        "nvidia_driver_capabilities": caps,
+        "nvidia_visible_devices": visible,
+        "libraries": libraries,
+        "vendor_files": vendor_files,
+        "vulkaninfo": vulkan,
+        "backends": results,
+        "dir": str(OUT),
+    }
+    (OUT / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    if passed:
+        say(f"OK: headless EEVEE runs on the NVIDIA GPU with {', '.join(passed)}.")
+        return 0
+    say(f"No backend rendered EEVEE on the NVIDIA GPU. Look at {OUT / 'driver.txt'} first "
+        "(NVIDIA_DRIVER_CAPABILITIES, the EGL/Vulkan libraries), then each backend's log.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

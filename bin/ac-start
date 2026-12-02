@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# The container's main process (ENTRYPOINT tini -- ac-start). It gets a fresh pod ready for Auto Content's cloud
+# renders, then keeps the container up:
+#
+#   1. ac-watchdog, first, so nothing below can leave a pod billing with nobody watching it (AC_WATCHDOG=0: off);
+#   2. what the NVIDIA runtime gave the container, in the log, and the driver's EGL/Vulkan vendor files when the
+#      runtime mounted the libraries without them (ac-nvidia-files);
+#   3. sshd on port 22: root only, with the keys in PUBLIC_KEY (one per line) and nothing else, and host keys made
+#      for this container;
+#   4. once sshd answers: /root/ac/ready, and "[ac] ready" on stdout;
+#   5. then it waits, starting the watchdog or sshd again if either ever stops.
+#
+# A step that fails is logged and the rest go on: the container stays up, so the watchdog can still end the pod.
+# Everything it says goes to stdout (the pod's log) and to /root/ac/start.log (readable over SSH).
+
+set -uo pipefail
+export TZ=UTC
+
+AC=/root/ac
+mkdir -p "$AC"
+
+log() {
+  printf '[ac] %s\n' "$*"
+  printf '%(%FT%TZ)T %s\n' -1 "$*" >> "$AC/start.log"
+}
+now() { printf '%(%s)T' -1; }
+
+[ $# -gt 0 ] && log "ac-start takes no arguments; ignoring: $*"
+
+# The first boot of this container disk. The watchdog counts AC_MAX_HOURS from it, and AC_IDLE_MINUTES from it
+# until the first heartbeat. A restarted container keeps its disk, and with it this time: a restart buys no hours.
+[[ $(cat "$AC/booted" 2>/dev/null) =~ ^[0-9]+$ ]] || now > "$AC/booted"
+rm -f "$AC/ready"
+
+# ───────────────────────── 1 · the watchdog ─────────────────────────
+watchdog_on=1
+case "${AC_WATCHDOG:-1}" in 0 | false | False | FALSE | no | No | NO | off | Off | OFF) watchdog_on=0 ;; esac
+wd_pid=""
+wd_started=0
+start_watchdog() {
+  /usr/local/bin/ac-watchdog &
+  wd_pid=$!
+  wd_started=$(now)
+}
+if [ "$watchdog_on" = 1 ]; then
+  start_watchdog
+else
+  log "watchdog off (AC_WATCHDOG=${AC_WATCHDOG}): nothing will end this pod but you"
+fi
+
+# ───────────────────────── 2 · the GPU ─────────────────────────
+gpus=$(nvidia-smi --query-gpu=index,name,driver_version,memory.total --format=csv,noheader 2>/dev/null || true)
+if [ -n "$gpus" ]; then
+  while IFS= read -r gpu; do log "GPU $gpu"; done <<<"$gpus"
+else
+  log "no NVIDIA GPU visible (nvidia-smi found none)"
+fi
+case ",${NVIDIA_DRIVER_CAPABILITIES:-}," in
+  *,all,* | *,graphics,*) ;;
+  *) log "warning: NVIDIA_DRIVER_CAPABILITIES is '${NVIDIA_DRIVER_CAPABILITIES:-unset}'. EEVEE needs 'all' (or 'graphics') in the pod's environment when it is created: changing it later does nothing." ;;
+esac
+while IFS= read -r line; do
+  [ -n "$line" ] && log "${line#\[ac\] }"
+done < <(/usr/local/bin/ac-nvidia-files 2>&1)
+
+# ───────────────────────── 3 · sshd ─────────────────────────
+# authorized_keys is rebuilt from PUBLIC_KEY at every start. Lines that aren't public keys are skipped (and said);
+# a literal "\n" between keys counts as a line break, as some consoles send them that way.
+install_keys() {
+  local keys=${PUBLIC_KEY:-} line fp n=0 new=/root/.ssh/authorized_keys.new one=/root/.ssh/.key.check
+  mkdir -p /root/.ssh && chmod 700 /root/.ssh
+  keys=${keys//$'\r'/}
+  keys=${keys//\\n/$'\n'}
+  if [ -z "${keys//[[:space:]]/}" ]; then
+    log "warning: PUBLIC_KEY is empty: no one can log in"
+    return
+  fi
+  : > "$new"
+  while IFS= read -r line; do
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [ -z "$line" ] && continue
+    [[ $line == \#* ]] && continue
+    printf '%s\n' "$line" > "$one"
+    if fp=$(ssh-keygen -l -f "$one" 2>/dev/null); then
+      printf '%s\n' "$line" >> "$new"
+      n=$((n + 1))
+      log "authorized key $fp"
+    else
+      log "warning: a line of PUBLIC_KEY isn't an SSH public key: skipped"
+    fi
+  done <<<"$keys"
+  rm -f "$one"
+  if [ "$n" -gt 0 ]; then
+    chmod 600 "$new" && mv -f "$new" /root/.ssh/authorized_keys
+  else
+    rm -f "$new"
+    log "warning: no usable key in PUBLIC_KEY: no one can log in"
+  fi
+}
+install_keys
+
+ssh-keygen -A >/dev/null 2>&1 || log "warning: ssh-keygen -A failed: sshd may have no host key"
+log "host key $(ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo '(no ed25519 key)')"
+mkdir -p /run/sshd && chmod 755 /run/sshd
+if ! check=$(/usr/sbin/sshd -t 2>&1); then log "warning: sshd -t says: $check"; fi
+
+sshd_pid=""
+sshd_started=0
+start_sshd() {
+  /usr/sbin/sshd -D -e &
+  sshd_pid=$!
+  sshd_started=$(now)
+}
+start_sshd
+
+# sshd answers when a connection to port 22 gets its banner.
+sshd_answers() {
+  (exec 3<>/dev/tcp/127.0.0.1/22 && IFS= read -r -t 3 banner <&3 && [[ $banner == SSH-* ]]) 2>/dev/null
+}
+
+stop() {
+  log "stopping"
+  [ -n "$wd_pid" ] && kill "$wd_pid" 2>/dev/null
+  [ -n "$sshd_pid" ] && kill "$sshd_pid" 2>/dev/null
+  exit 0
+}
+trap stop TERM INT
+
+# ───────────────────────── 4, 5 · ready, then keep both up ─────────────────────────
+ready=0
+while :; do
+  if [ "$ready" = 0 ] && sshd_answers; then
+    printf '%(%FT%TZ)T\n' -1 > "$AC/ready"
+    ready=1
+    log "ready"
+  fi
+  # Neither is started again sooner than 10 s after its last start, so one that can't stay up isn't spun.
+  if [ "$watchdog_on" = 1 ] && ! kill -0 "$wd_pid" 2>/dev/null && [ $(($(now) - wd_started)) -ge 10 ]; then
+    log "the watchdog stopped: starting it again"
+    start_watchdog
+  fi
+  if ! kill -0 "$sshd_pid" 2>/dev/null && [ $(($(now) - sshd_started)) -ge 10 ]; then
+    log "sshd stopped: starting it again"
+    start_sshd
+  fi
+  if [ "$ready" = 0 ]; then sleep 0.5 & else sleep 5 & fi
+  wait "$!"
+done
