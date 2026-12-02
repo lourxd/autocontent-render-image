@@ -82,8 +82,9 @@ RUN base="https://download.blender.org/release/Blender${BLENDER_SERIES}"; \
  && ln -s /opt/blender/blender /usr/local/bin/blender
 
 # The build fails unless every library Blender and its bundled libraries link to is there, and unless
-# `blender --version` says Blender 5.2.3. Left out of the first: the GPU vendors' own libraries (libcuda comes with
-# the NVIDIA driver at run time; AMD's HIP and Intel's Level Zero are for GPUs this image never sees).
+# `blender --version` says Blender 5.2.3 (5.2 is an LTS series: it says "Blender 5.2.3 LTS"). Left out of the
+# first: the GPU vendors' own libraries (libcuda comes with the NVIDIA driver at run time; AMD's HIP and Intel's
+# Level Zero are for GPUs this image never sees).
 RUN missing=$( { ldd /opt/blender/blender; for f in /opt/blender/lib/*.so*; do LD_LIBRARY_PATH=/opt/blender/lib ldd "$f"; done; } 2>/dev/null \
       | awk '/not found/ {print $1}' | sort -u \
       | grep -vE '^(libcuda\.so\.1|libamdhip64\.so\.[0-9]+|libze_loader\.so\.1)$' | tr '\n' ' ' || true); \
@@ -91,7 +92,10 @@ RUN missing=$( { ldd /opt/blender/blender; for f in /opt/blender/lib/*.so*; do L
     echo "Blender's libraries: all there"; \
     version=$(blender --version 2>&1); first=$(grep -m1 '^Blender ' <<<"$version" || true); \
     echo "$version"; \
-    if [ "$first" != "Blender ${BLENDER_VERSION}" ]; then echo "expected 'Blender ${BLENDER_VERSION}', got '${first:-nothing}'"; exit 1; fi
+    case "$first" in \
+      "Blender ${BLENDER_VERSION}" | "Blender ${BLENDER_VERSION} "*) ;; \
+      *) echo "expected 'Blender ${BLENDER_VERSION}', got '${first:-nothing}'"; exit 1 ;; \
+    esac
 
 # runpodctl, checked the same way. It reads RUNPOD_API_KEY, which RunPod gives every pod (scoped to that pod).
 RUN base="https://github.com/runpod/runpodctl/releases/download/v${RUNPODCTL_VERSION}"; \

@@ -96,7 +96,7 @@ beat_pid=$!
 for k in k1 k2; do
   out=$(ssh "${ssh_opts[@]}" -i "$tmp/$k" root@127.0.0.1 'whoami; blender --version | head -n 1') \
     || fail "key $k can't log in"
-  [ "$out" = $'root\nBlender 5.2.3' ] || fail "key $k got: $out"
+  case "$out" in $'root\nBlender 5.2.3' | $'root\nBlender 5.2.3 '*) ;; *) fail "key $k got: $out" ;; esac
 done
 ok "both keys of PUBLIC_KEY log in as root"
 if ssh "${ssh_opts[@]}" -i "$tmp/k3" root@127.0.0.1 true 2>/dev/null; then fail "a key that isn't in PUBLIC_KEY logged in"; fi

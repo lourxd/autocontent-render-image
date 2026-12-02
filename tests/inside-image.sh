@@ -12,7 +12,8 @@ fail() {
 # Blender 5.2.3 at /opt/blender, on PATH, and able to run Python headless.
 version=$(blender --version 2>/dev/null) || fail "blender --version failed: $version"
 first=${version%%$'\n'*}
-[ "$first" = "Blender 5.2.3" ] || fail "blender --version says '$first'"
+# 5.2 is an LTS series: "Blender 5.2.3 LTS".
+case "$first" in "Blender 5.2.3" | "Blender 5.2.3 "*) ;; *) fail "blender --version says '$first'" ;; esac
 [ "$(readlink -f /usr/local/bin/blender)" = /opt/blender/blender ] || fail "/usr/local/bin/blender isn't /opt/blender/blender"
 ok "$first at /opt/blender"
 out=$(blender -b --factory-startup -noaudio --python-expr 'import bpy; print("BPY_OK", bpy.app.version_string)' 2>&1) \

@@ -133,7 +133,8 @@ requests, then tests it before anything is pushed:
 
 - the scripts: `bash -n` and shellcheck;
 - the build itself fails if Blender's or runpodctl's checksum doesn't match, if `blender --version` isn't
-  `Blender 5.2.3`, if a library Blender links to is missing (ldd), or if Mesa could still answer for the GPU;
+  `Blender 5.2.3` (5.2 is an LTS series, so it says `Blender 5.2.3 LTS`), if a library Blender links to is missing
+  (ldd), or if Mesa could still answer for the GPU;
 - `tests/smoke.sh`: the entrypoint and labels; inside the image `blender --version`, headless Blender running Python,
   `python3 -c 'import yaml, numpy'`, `ffmpeg -version` and a libx264 encode, `sshd -t` and `sshd -T` (key-only root
   login), no SSH host key baked in, runpodctl, and `ac-selftest`, which must fail every backend without a GPU;
