@@ -26,12 +26,14 @@ the tools for that and nothing of anyone's: no keys, no fonts, no projects.
 | `ac-selftest` | one EEVEE frame per GPU backend: does this machine render on its NVIDIA GPU? |
 | `ac-nvidia-files` | writes the NVIDIA EGL/Vulkan vendor files when the runtime mounted the driver without them |
 
-There are no Mesa drivers on purpose: when NVIDIA's EGL or Vulkan isn't there, Blender fails instead of rendering
-quietly (and slowly) in software. The build checks that no Mesa EGL, GLX or Vulkan driver and no vendor or ICD file
-got in. Some of Mesa's shared libraries come with ffmpeg's dependencies (libgbm1, mesa-libgallium); without a vendor
-library or ICD nothing can load them for rendering. There are no fonts beyond Blender's and Ubuntu's either: projects
-that draw their text inside Blender (`text: blender`) render on the Mac; the cloud takes `text: mograph` projects,
-whose captions the Mac burns in.
+Mesa can't answer for the GPU, on purpose: when NVIDIA's EGL or Vulkan isn't there, Blender fails instead of
+rendering quietly (and slowly) in software. Ubuntu 24.04's glvnd packages depend on Mesa's EGL and GLX libraries, so
+those are installed, but their entry points (the EGL vendor file glvnd reads, `libEGL_mesa`, `libGLX_mesa`) are
+diverted with `dpkg-divert` to `/usr/lib/mesa-disabled`, where neither glvnd nor the dynamic linker looks. There is
+no software Vulkan driver (`mesa-vulkan-drivers` isn't installed). The build fails if any Mesa entry point, EGL vendor
+file or Vulkan ICD is left; the NVIDIA runtime brings NVIDIA's own when the pod starts. There are no fonts beyond
+Blender's and Ubuntu's either: projects that draw their text inside Blender (`text: blender`) render on the Mac; the
+cloud takes `text: mograph` projects, whose captions the Mac burns in.
 
 ## Running it
 
@@ -131,7 +133,7 @@ requests, then tests it before anything is pushed:
 
 - the scripts: `bash -n` and shellcheck;
 - the build itself fails if Blender's or runpodctl's checksum doesn't match, if `blender --version` isn't
-  `Blender 5.2.3`, if a library Blender links to is missing (ldd), or if a Mesa driver got in;
+  `Blender 5.2.3`, if a library Blender links to is missing (ldd), or if Mesa could still answer for the GPU;
 - `tests/smoke.sh`: the entrypoint and labels; inside the image `blender --version`, headless Blender running Python,
   `python3 -c 'import yaml, numpy'`, `ffmpeg -version` and a libx264 encode, `sshd -t` and `sshd -T` (key-only root
   login), no SSH host key baked in, runpodctl, and `ac-selftest`, which must fail every backend without a GPU;

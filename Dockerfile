@@ -25,11 +25,11 @@ ARG RUNPODCTL_SHA256=ae0a2e5ff723c8fceb609e7120dfcaa4d681bf3015adc74141812a21f2b
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# System packages, without recommends: libegl1 and libgl1 recommend Mesa's EGL and GLX, and vulkan-tools Mesa's
-# Vulkan drivers, which are exactly what must never answer for the GPU (they would be a silent software fallback).
-# Beyond the Phase 0 list (scripts/remote/setup_pod.sh): python3-numpy, because pipeline/__main__.py imports
-# pipeline/glitch.py, which imports numpy; libopengl0, libglx0 and libxt6, which Blender's bundled libraries link
-# to (the ldd check below). The image carries no SSH host keys: ac-start makes each container its own.
+# System packages, without recommends: libvulkan1 recommends Mesa's Vulkan drivers (lavapipe among them), which
+# must never answer for the GPU (they would be a silent software fallback). Beyond the Phase 0 list
+# (scripts/remote/setup_pod.sh): python3-numpy, because pipeline/__main__.py imports pipeline/glitch.py, which
+# imports numpy; libopengl0, libglx0 and libxt6, which Blender's bundled libraries link to (the ldd check below).
+# The image carries no SSH host keys: ac-start makes each container its own.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -41,18 +41,30 @@ RUN apt-get update \
  && rm -f /etc/ssh/ssh_host_* \
  && usermod -p '*' root
 
-# No Mesa driver can answer for the GPU: no Mesa EGL or GLX vendor library, no Vulkan driver, no OSMesa, and no
-# EGL vendor or Vulkan ICD file at all (the NVIDIA runtime brings NVIDIA's; ac-nvidia-files writes them if it
-# didn't). Mesa's shared pieces that ffmpeg's dependencies pull in (libgbm1, mesa-libgallium) are inert without
-# those, and are listed for the record.
-RUN mesa=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | awk '$1 == "ii" && $2 ~ /mesa|gallium|libgbm/ {print $2}' | tr '\n' ' '); \
-    echo "Mesa packages present (inert without a vendor library or ICD): ${mesa:-none}"; \
-    bad=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' \
-      | awk '$1 == "ii" && $2 ~ /^(libegl-mesa0|libglx-mesa0|mesa-vulkan-drivers|libosmesa6|libgl1-amber-dri)$/ {print $2}' | tr '\n' ' '); \
-    if [ -n "$bad" ]; then echo "Mesa drivers got into the image: $bad"; exit 1; fi; \
-    vendor=$(find /usr/share/glvnd /etc/glvnd /usr/share/vulkan /etc/vulkan -path '*egl_vendor.d/*' -o -path '*icd.d/*' 2>/dev/null | tr '\n' ' '); \
-    if [ -n "$vendor" ]; then echo "EGL vendor or Vulkan ICD files in the image: $vendor"; exit 1; fi; \
-    echo "no Mesa EGL/GLX/Vulkan driver, no vendor or ICD file"
+# Mesa can't answer for the GPU. On Ubuntu 24.04 libegl1 and libglx0 depend on Mesa's EGL and GLX vendor
+# libraries (Debian only recommends them), so those packages are installed; their entry points (the EGL vendor
+# file glvnd reads, libEGL_mesa, libGLX_mesa) are diverted to /usr/lib/mesa-disabled, where neither glvnd nor
+# ldconfig looks, and dpkg keeps them there through upgrades. There is no software Vulkan driver to divert
+# (mesa-vulkan-drivers isn't installed). The build fails if a Mesa entry point, any EGL vendor file or any Vulkan
+# ICD is left: the NVIDIA runtime brings NVIDIA's own, and ac-nvidia-files writes them when it doesn't. What stays
+# of Mesa (its DRI drivers, libgallium, libgbm, which ffmpeg's SDL needs) is only ever loaded through those.
+RUN mkdir -p /usr/lib/mesa-disabled \
+ && for f in $(dpkg -L libegl-mesa0 libglx-mesa0 | grep -E '/(libEGL_mesa|libGLX_mesa|libGLX_indirect)\.so[.0-9]*$|/egl_vendor\.d/[^/]+\.json$'); do \
+      if [ -e "$f" ] || [ -L "$f" ]; then \
+        dpkg-divert --local --rename --divert "/usr/lib/mesa-disabled/${f##*/}" --add "$f" || exit 1; \
+      fi; \
+    done \
+ && ldconfig \
+ && left=$( { find /usr/share/glvnd /etc/glvnd /usr/share/vulkan /etc/vulkan \( -path '*egl_vendor.d/*' -o -path '*icd.d/*' \) 2>/dev/null; \
+              find /usr/lib /lib -name 'libEGL_mesa.so*' -not -path '/usr/lib/mesa-disabled/*' 2>/dev/null; \
+              find /usr/lib /lib -name 'libGLX_mesa.so*' -not -path '/usr/lib/mesa-disabled/*' 2>/dev/null; \
+              ldconfig -p | grep -E 'lib(EGL|GLX)_mesa' || true; } | tr '\n' ' ') \
+ && if [ -n "$left" ]; then echo "Mesa can still answer for the GPU: $left"; exit 1; fi \
+ && bad=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' \
+      | awk '$1 == "ii" && $2 ~ /^(mesa-vulkan-drivers|libosmesa6|libgl1-amber-dri)$/ {print $2}' | tr '\n' ' ') \
+ && if [ -n "$bad" ]; then echo "software GL/Vulkan drivers in the image: $bad"; exit 1; fi \
+ && dpkg-divert --list | grep mesa-disabled \
+ && echo "Mesa can't answer for the GPU: no Mesa EGL/GLX entry point, no EGL vendor file, no Vulkan ICD"
 
 # Blender, checked against the pinned SHA-256, which must also be what blender.org's checksum file says today.
 RUN base="https://download.blender.org/release/Blender${BLENDER_SERIES}"; \

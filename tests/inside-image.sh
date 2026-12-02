@@ -60,15 +60,22 @@ for tool in rsync curl xz pgrep pkill vulkaninfo; do
 done
 ok "rsync, curl, xz, pgrep, pkill, vulkaninfo"
 
-# Nothing can answer for the GPU in software: no Mesa EGL/GLX/Vulkan driver, no EGL vendor or Vulkan ICD file.
+# Nothing can answer for the GPU in software: Mesa's EGL/GLX entry points are diverted away, there is no software
+# Vulkan driver, and no EGL vendor or Vulkan ICD file at all (the NVIDIA runtime brings NVIDIA's).
 # (the single quotes keep dpkg-query's own ${fields})
 # shellcheck disable=SC2016
 bad=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' \
-  | awk '$1 == "ii" && $2 ~ /^(libegl-mesa0|libglx-mesa0|mesa-vulkan-drivers|libosmesa6)$/ {print $2}' | tr '\n' ' ')
-[ -z "$bad" ] || fail "Mesa drivers in the image: $bad"
-vendor=$(find /usr/share/glvnd /etc/glvnd /usr/share/vulkan /etc/vulkan -path '*egl_vendor.d/*' -o -path '*icd.d/*' 2>/dev/null | tr '\n' ' ' || true)
+  | awk '$1 == "ii" && $2 ~ /^(mesa-vulkan-drivers|libosmesa6|libgl1-amber-dri)$/ {print $2}' | tr '\n' ' ')
+[ -z "$bad" ] || fail "software GL/Vulkan drivers in the image: $bad"
+vendor=$(find /usr/share/glvnd /etc/glvnd /usr/share/vulkan /etc/vulkan \( -path '*egl_vendor.d/*' -o -path '*icd.d/*' \) 2>/dev/null | tr '\n' ' ' || true)
 [ -z "$vendor" ] || fail "EGL vendor or Vulkan ICD files in the image: $vendor"
-ok "no Mesa driver, no vendor or ICD file"
+ldconfig
+mesa=$( { find /usr/lib /lib \( -name 'libEGL_mesa.so*' -o -name 'libGLX_mesa.so*' \) -not -path '/usr/lib/mesa-disabled/*' 2>/dev/null; \
+  ldconfig -p | grep -E 'lib(EGL|GLX)_mesa'; } | tr '\n' ' ' || true)
+[ -z "$mesa" ] || fail "Mesa's EGL/GLX can still be loaded: $mesa"
+diverted=$(dpkg-divert --list | grep -c mesa-disabled || true)
+[ "$diverted" -ge 3 ] || fail "only $diverted Mesa entry points are diverted"
+ok "Mesa can't answer for the GPU ($diverted entry points diverted, no vendor or ICD file, no software Vulkan)"
 
 # The watchdog's off switch.
 out=$(AC_WATCHDOG=0 ac-watchdog) || fail "AC_WATCHDOG=0 ac-watchdog failed"

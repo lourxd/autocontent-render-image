@@ -2,7 +2,7 @@
 # Smoke tests of a built image on a machine with Docker and no GPU (GitHub's runners):
 #   1. what the image declares: tini then ac-start as the entrypoint, the NVIDIA variables, port 22, its labels;
 #   2. inside it (tests/inside-image.sh): blender --version, headless Blender, python3 with yaml and numpy,
-#      ffmpeg -version and a libx264 encode, sshd -t with key-only root login, runpodctl, no Mesa driver, and
+#      ffmpeg -version and a libx264 encode, sshd -t with key-only root login, runpodctl, Mesa unable to answer for the GPU, and
 #      ac-selftest failing every backend, as it must without a GPU.
 #
 #   tests/smoke.sh <image>
