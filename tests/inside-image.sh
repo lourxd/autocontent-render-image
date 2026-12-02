@@ -57,6 +57,33 @@ out=$(python3 -c 'import sys, yaml, numpy; print(sys.version.split()[0], "yaml",
   || fail "python3 can't import yaml and numpy"
 ok "python3 $out"
 
+# HTTPS with the system's CA certificates: the pod downloads the project from Cloudflare R2 with python3's urllib
+# (pipeline.remote fetch), and curl must speak HTTPS too. An HTTP answer of any status means the TLS handshake and
+# the certificate check went through (www.cloudflare.com answers Python-urllib's User-Agent with 403); a TLS or
+# network failure fails the test.
+status=$(dpkg -s ca-certificates 2>/dev/null || true)
+grep -qx 'Status: install ok installed' <<<"$status" || fail "ca-certificates isn't installed"
+[ -s /etc/ssl/certs/ca-certificates.crt ] || fail "/etc/ssl/certs/ca-certificates.crt is missing or empty"
+out=$(python3 -c '
+import ssl, urllib.error, urllib.request
+try:
+    urllib.request.urlopen("https://www.cloudflare.com", timeout=20).read(64)
+    print("200")
+except urllib.error.HTTPError as e:
+    print(f"HTTP {e.code}, after a verified TLS handshake")
+print("CA file", ssl.get_default_verify_paths().openssl_cafile)
+' 2>&1) || fail "python3 can't fetch https://www.cloudflare.com: $out"
+ok "python3 urllib over HTTPS: $(tr '\n' ' ' <<<"$out")"
+set +e
+curl -fsS -o /dev/null https://www.cloudflare.com
+code=$?
+set -e
+case $code in
+  0) ok "curl -fsS https://www.cloudflare.com" ;;
+  22) ok "curl over HTTPS: an HTTP error status, after a verified TLS handshake" ;;
+  *) fail "curl -fsS https://www.cloudflare.com failed (exit $code)" ;;
+esac
+
 # ffmpeg, and the encoder the pipeline uses (libx264, yuv420p, faststart).
 version=$(ffmpeg -version) || fail "ffmpeg -version failed"
 ok "${version%%$'\n'*}"

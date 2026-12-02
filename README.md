@@ -156,9 +156,12 @@ requests, then tests it before anything is pushed:
 - the build itself fails if Blender's or runpodctl's checksum doesn't match, if `blender --version` isn't
   `Blender 5.2.3` (5.2 is an LTS series, so it says `Blender 5.2.3 LTS`), if a library Blender links to is missing
   (ldd), or if Mesa could still answer for the GPU;
-- `tests/smoke.sh`: the entrypoint and labels; inside the image `blender --version`, headless Blender running Python,
-  `python3 -c 'import yaml, numpy'`, `ffmpeg -version` and a libx264 encode, `sshd -t` and `sshd -T` (key-only root
-  login), no SSH host key baked in, runpodctl, and `ac-selftest`, which must fail every backend without a GPU;
+- `tests/smoke.sh`: the entrypoint and labels; inside the image `blender --version`, headless Blender running Python
+  and importing what studio3d's engine imports (the Cycles add-on enabled), an ldd check of Blender, ffmpeg and
+  ffprobe, `python3 -c 'import yaml, numpy'`, HTTPS with the system's CA certificates through python3's urllib and
+  curl (the pod downloads projects from Cloudflare R2), `ffmpeg -version`, a libx264 encode and the pipeline's own
+  ffmpeg/ffprobe commands, `sshd -t` and `sshd -T` (key-only root login), no SSH host key baked in, runpodctl, and
+  `ac-selftest`, which must fail every backend without a GPU;
 - `tests/container.sh`: SSH with two keys, a refused third key, no password method, rsync both ways, a host key per
   container; the watchdog against a fake RunPod API: a fresh heartbeat keeps the pod, a stopped one ends it through
   runpodctl, and `AC_MAX_HOURS` ends it whatever the heartbeat, stopping the render and Blender first and falling
