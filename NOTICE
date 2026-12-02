@@ -27,6 +27,23 @@ runpodctl 3.1.1 (RunPod)
   Source:   https://github.com/runpod/runpodctl/tree/v3.1.1
   Installed at /usr/local/bin/runpodctl.
 
+The slim image (tag blender-5.2.3-slim, built from Dockerfile.slim) differs in two ways:
+
+  Blender 5.2.3 is the same build with some files left out, none of them changed: Cycles' GPU kernels
+  (scripts/addons_core/cycles/lib/*.zst), Open Image Denoise's HIP and SYCL modules, the SYCL runtime's Level Zero
+  adapter, the static libpython3.13.a (both copies) and the translations under datafiles/locale/<language>/.
+  Dockerfile.slim lists exactly what is removed; the complete source is where it is for the full image.
+
+  FFmpeg 6.1.4 replaces Ubuntu's ffmpeg package. It is FFmpeg's unmodified source, built in the image's build
+  with libx264, so the result is under the GPL (GPL-2.0-or-later):
+  Source:   https://ffmpeg.org/releases/ffmpeg-6.1.4.tar.xz
+            SHA-256 a231e3d5742c44b1cdaebfb98ad7b6200d12763e0b6db9e1e2c5891f2c083a18
+  Built:    ./configure --prefix=/usr/local --enable-gpl --enable-libx264 --enable-zlib --enable-pthreads
+            --disable-autodetect --enable-shared --disable-static --disable-debug --disable-doc --disable-ffplay
+            --disable-network (Dockerfile.slim, stage ffmpeg)
+  Installed at /usr/local/bin (ffmpeg, ffprobe) and /usr/local/lib (libav*, libsw*, libpostproc). x264 is Ubuntu's
+  libx264-164 package (GPL-2.0-or-later), as with Ubuntu's ffmpeg.
+
 Ubuntu 24.04 LTS and its packages
   The base image (ubuntu:24.04) and the packages installed on it from Ubuntu's archive: among them ffmpeg and its
   libraries (built by Ubuntu under the GPL, GPL-2.0-or-later), OpenSSH, Python 3.12, PyYAML, NumPy, rsync, curl,

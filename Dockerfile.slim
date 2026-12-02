@@ -1,0 +1,239 @@
+# syntax=docker/dockerfile:1
+#
+# ghcr.io/lourxd/autocontent-render:blender-5.2.3-slim: the same machine as the Dockerfile's image
+# (:blender-5.2.3), much smaller, so a pod pulls and starts it sooner. It renders the same: the same Blender 5.2.3
+# build and the same libx264, the same scripts, sshd, watchdog, self-test and Mesa diversions. What differs:
+#
+#   - Blender without what EEVEE never loads (stage `blender`): Cycles' GPU kernels (CUDA cubins, OptiX/CUDA PTX,
+#     HIP fatbins and HIP RT), Open Image Denoise's AMD and Intel GPU modules, the SYCL runtime's Level Zero adapter,
+#     the two copies of the static libpython (for building C extensions) and the interface translations. The build
+#     prints the size before and after each removal. Everything the blender binary links to stays (it links
+#     libcycles_kernel_oneapi_aot.so, libhiprt and libsycl itself, so those stay too), and so do Blender's Python
+#     modules, fonts, colour management and assets;
+#   - ffmpeg 6.1.4 (Ubuntu 24.04 ships 6.1.1) built from ffmpeg.org's source, pinned by SHA-256 (stage `ffmpeg`),
+#     with every native codec, format and filter and only two external libraries: Ubuntu's libx264 (the encoder the
+#     pipeline uses, the same package as before) and zlib (PNG). It replaces Ubuntu's ffmpeg package and the ~150
+#     libraries it pulled in (codecs, SDL, PulseAudio, librsvg, flite, ...);
+#   - the big, rarely changing layers first: Blender, then ffmpeg, then Ubuntu's packages. The workflow pushes the
+#     layers zstd-compressed.
+#
+# Versions are pinned here: the base image by digest, Blender, ffmpeg and runpodctl by version and SHA-256. Ubuntu's
+# packages are whatever 24.04 ships the day the image is built; the image's digest names the result.
+
+ARG UBUNTU=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+
+# ───────────────────────── Blender, without what EEVEE never loads ─────────────────────────
+FROM ${UBUNTU} AS blender
+ARG BLENDER_VERSION=5.2.3
+ARG BLENDER_SERIES=5.2
+# From https://download.blender.org/release/Blender5.2/blender-5.2.3.sha256 (the build checks it still says so).
+ARG BLENDER_SHA256=78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+
+# Blender, checked against the pinned SHA-256, which must also be what blender.org's checksum file says today.
+RUN base="https://download.blender.org/release/Blender${BLENDER_SERIES}"; \
+    tarball="blender-${BLENDER_VERSION}-linux-x64.tar.xz"; \
+    curl -fsSL --retry 5 --retry-all-errors -o /tmp/blender.sha256 "$base/blender-${BLENDER_VERSION}.sha256" \
+ && published=$(awk -v f="$tarball" '$2 == f || $2 == "*"f {print $1}' /tmp/blender.sha256) \
+ && if [ "$published" != "$BLENDER_SHA256" ]; then \
+      echo "blender-${BLENDER_VERSION}.sha256 says '${published:-nothing}' for $tarball, the Dockerfile pins $BLENDER_SHA256"; exit 1; \
+    fi \
+ && curl -fsSL --retry 5 --retry-all-errors -o /tmp/blender.tar.xz "$base/$tarball" \
+ && echo "${BLENDER_SHA256}  /tmp/blender.tar.xz" | sha256sum -c - \
+ && tar -xJf /tmp/blender.tar.xz -C /opt \
+ && mv "/opt/blender-${BLENDER_VERSION}-linux-x64" /opt/blender \
+ && rm -f /tmp/blender.tar.xz /tmp/blender.sha256
+
+# What EEVEE never loads, each removal measured. Every path must be there (a new Blender that moved one fails the
+# build rather than shipping it), and nothing removed is a library anything left links to (the final stage's ldd
+# check). EEVEE renders through Blender's GPU module (Vulkan or OpenGL); none of this is on that path:
+#   - Cycles' GPU kernels: loaded only when Cycles renders on a CUDA, OptiX or HIP device. The Cycles add-on stays
+#     enabled; without its kernels it can only render on the CPU, which nothing here asks it to;
+#   - Open Image Denoise's HIP (AMD) and SYCL (Intel) modules: OIDN loads a GPU module only for a GPU of that
+#     vendor. Its CPU and CUDA modules stay;
+#   - the SYCL runtime's Level Zero adapter (Intel GPUs), which its loader opens only to look for one;
+#   - libpython3.13.a, twice: the static library, for compiling and embedding, never loaded by anything;
+#   - the interface translations (datafiles/locale/<language>/): the renders run with factory settings and no
+#     LANG, in English. The list of languages (datafiles/locale/languages) stays.
+RUN cd /opt/blender \
+ && series=([0-9]*.[0-9]*/) && v=${series[0]%/} \
+ && size() { du -sb /opt/blender | cut -f1; } \
+ && drop() { \
+      local what=$1 before after p; shift; \
+      [ $# -gt 0 ] || { echo "nothing to remove for: $what"; return 1; }; \
+      for p in "$@"; do [ -e "$p" ] || { echo "not there: $p ($what)"; return 1; }; done; \
+      before=$(size); rm -rf -- "$@"; after=$(size); \
+      awk -v w="$what" -v n="$#" -v b="$before" -v a="$after" \
+        'BEGIN {printf "  %-62s %4d files  -%6.1f MB   now %7.1f MB\n", w, n, (b - a) / 1e6, a / 1e6}'; \
+    } \
+ && shopt -s nullglob \
+ && start=$(size) \
+ && awk -v s="$start" -v v="$v" 'BEGIN {printf "Blender %s, as blender.org ships it: %.1f MB\n", v, s / 1e6}' \
+ && kernels="$v/scripts/addons_core/cycles/lib" \
+ && drop "Cycles: CUDA kernels (*.cubin.zst)" "$kernels"/*.cubin.zst \
+ && drop "Cycles: CUDA/OptiX PTX (*.ptx.zst)" "$kernels"/*.ptx.zst \
+ && drop "Cycles: HIP kernels (*.fatbin.zst)" "$kernels"/*.fatbin.zst \
+ && drop "Cycles: HIP RT kernels (*.hipfb.zst)" "$kernels"/*.hipfb.zst \
+ && left=$(find "$kernels" -mindepth 1 | tr '\n' ' ') \
+ && if [ -n "$left" ]; then echo "Cycles' lib folder still has: $left"; exit 1; fi \
+ && drop "Open Image Denoise: HIP and SYCL modules" lib/libOpenImageDenoise_device_hip.so* lib/libOpenImageDenoise_device_sycl.so* \
+ && drop "SYCL runtime: Level Zero adapter" lib/libur_adapter_level_zero*.so* \
+ && drop "Python: static libpython3.13.a (2 copies)" "$v"/python/lib/libpython3*.a "$v"/python/lib/python3*/config-*/libpython3*.a \
+ && drop "interface translations (datafiles/locale/<language>/)" $(find "$v/datafiles/locale" -mindepth 1 -maxdepth 1 -type d) \
+ && test -f "$v/datafiles/locale/languages" \
+ && end=$(size) \
+ && awk -v s="$start" -v e="$end" 'BEGIN {printf "Blender pruned: %.1f MB -> %.1f MB (-%.1f MB)\n", s / 1e6, e / 1e6, (s - e) / 1e6}'
+
+# ───────────────────────── ffmpeg, from source, with libx264 ─────────────────────────
+FROM ${UBUNTU} AS ffmpeg
+ARG FFMPEG_VERSION=6.1.4
+# sha256sum of https://ffmpeg.org/releases/ffmpeg-6.1.4.tar.xz (signed by FFmpeg's release key: ffmpeg-6.1.4.tar.xz.asc).
+ARG FFMPEG_SHA256=a231e3d5742c44b1cdaebfb98ad7b6200d12763e0b6db9e1e2c5891f2c083a18
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential nasm pkg-config libx264-dev zlib1g-dev ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+# Shared libraries (ffmpeg and ffprobe share them) in /usr/local. --disable-autodetect: nothing but what is named
+# here, whatever the build machine has; that also turns off threads, so --enable-pthreads. zlib is the PNG codec's.
+RUN curl -fsSL --retry 5 --retry-all-errors -o /tmp/ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+ && echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+ && mkdir /tmp/ffmpeg && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg --strip-components=1 \
+ && cd /tmp/ffmpeg \
+ && ./configure --prefix=/usr/local --enable-gpl --enable-libx264 --enable-zlib --enable-pthreads \
+      --disable-autodetect --enable-shared --disable-static --disable-debug --disable-doc --disable-ffplay \
+      --disable-network \
+ && make -j"$(nproc)" \
+ && make install DESTDIR=/stage \
+ && rm -rf /stage/usr/local/include /stage/usr/local/lib/pkgconfig /stage/usr/local/share \
+ && find /stage/usr/local -type f \( -path '*/bin/*' -o -name '*.so.*' \) -exec strip --strip-unneeded {} + \
+ && export LD_LIBRARY_PATH=/stage/usr/local/lib \
+ && version=$(/stage/usr/local/bin/ffmpeg -hide_banner -version) && echo "${version%%$'\n'*}" \
+ && has() { \
+      local kind=$1 list name; shift; list=$(/stage/usr/local/bin/ffmpeg -hide_banner -"$kind" 2>/dev/null); \
+      for name in "$@"; do \
+        awk -v n="$name" '{k = split($2, a, ","); for (i = 1; i <= k; i++) if (a[i] == n) f = 1} END {exit !f}' <<<"$list" \
+          || { echo "this ffmpeg has no $name in -$kind"; return 1; }; \
+      done; \
+    } \
+ && has encoders libx264 png rawvideo aac mjpeg \
+ && has decoders png h264 rawvideo mjpeg aac mp3 pcm_s16le \
+ && has demuxers image2 mov rawvideo lavfi wav mp3 \
+ && has muxers mp4 mov image2 rawvideo matroska wav \
+ && has filters overlay format scale setpts fps concat xfade amix loudnorm ebur128 \
+ && cd / && rm -rf /tmp/ffmpeg /tmp/ffmpeg.tar.xz \
+ && du -sh /stage/usr/local && ls -l /stage/usr/local/bin /stage/usr/local/lib
+
+# ───────────────────────── the image ─────────────────────────
+FROM ${UBUNTU}
+ARG BLENDER_VERSION=5.2.3
+ARG RUNPODCTL_VERSION=3.1.1
+# From the release's checksums_3.1.1_sha256.txt (the build checks it still says so).
+ARG RUNPODCTL_SHA256=ae0a2e5ff723c8fceb609e7120dfcaa4d681bf3015adc74141812a21f2bb9486
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# The big layers first, each independent of the ones under it (--link): a new Ubuntu or a new script leaves them as
+# they are, and a host that has pulled them once keeps them.
+COPY --link --from=blender /opt/blender /opt/blender
+COPY --link --from=ffmpeg /stage/usr/local/ /usr/local/
+
+# System packages, without recommends: libvulkan1 recommends Mesa's Vulkan drivers (lavapipe among them), which
+# must never answer for the GPU (they would be a silent software fallback). The same list as the Dockerfile's, but
+# for ffmpeg: libx264-164 is the one library this image's ffmpeg needs from Ubuntu (Ubuntu's ffmpeg encoded with
+# the same package). python3-numpy because pipeline/__main__.py imports pipeline/glitch.py, which imports numpy;
+# libopengl0, libglx0 and libxt6, which Blender's bundled libraries link to (the ldd check below).
+# The image carries no SSH host keys: ac-start makes each container its own.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      openssh-server rsync libx264-164 python3 python3-yaml python3-numpy ca-certificates curl xz-utils procps tini \
+      libegl1 libgl1 libglvnd0 libglx0 libopengl0 libvulkan1 vulkan-tools \
+      libx11-6 libxext6 libxkbcommon0 libxi6 libxrender1 libxxf86vm1 libxfixes3 libxt6 libsm6 libice6 \
+      libwayland-client0 \
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -f /etc/ssh/ssh_host_* \
+ && usermod -p '*' root \
+ && ldconfig
+
+# Mesa can't answer for the GPU. On Ubuntu 24.04 libegl1 and libglx0 depend on Mesa's EGL and GLX vendor
+# libraries (Debian only recommends them), so those packages are installed; their entry points (the EGL vendor
+# file glvnd reads, libEGL_mesa, libGLX_mesa) are diverted to /usr/lib/mesa-disabled, where neither glvnd nor
+# ldconfig looks, and dpkg keeps them there through upgrades. There is no software Vulkan driver to divert
+# (mesa-vulkan-drivers isn't installed). The build fails if a Mesa entry point, any EGL vendor file or any Vulkan
+# ICD is left: the NVIDIA runtime brings NVIDIA's own, and ac-nvidia-files writes them when it doesn't. What stays
+# of Mesa (its DRI drivers, libgallium, libgbm, which Mesa's EGL and GLX depend on) is only ever loaded through those.
+RUN mkdir -p /usr/lib/mesa-disabled \
+ && for f in $(dpkg -L libegl-mesa0 libglx-mesa0 | grep -E '/(libEGL_mesa|libGLX_mesa|libGLX_indirect)\.so[.0-9]*$|/egl_vendor\.d/[^/]+\.json$'); do \
+      if [ -e "$f" ] || [ -L "$f" ]; then \
+        dpkg-divert --local --rename --divert "/usr/lib/mesa-disabled/${f##*/}" --add "$f" || exit 1; \
+      fi; \
+    done \
+ && ldconfig \
+ && left=$( { find /usr/share/glvnd /etc/glvnd /usr/share/vulkan /etc/vulkan \( -path '*egl_vendor.d/*' -o -path '*icd.d/*' \) 2>/dev/null; \
+              find /usr/lib /lib -name 'libEGL_mesa.so*' -not -path '/usr/lib/mesa-disabled/*' 2>/dev/null; \
+              find /usr/lib /lib -name 'libGLX_mesa.so*' -not -path '/usr/lib/mesa-disabled/*' 2>/dev/null; \
+              ldconfig -p | grep -E 'lib(EGL|GLX)_mesa' || true; } | tr '\n' ' ') \
+ && if [ -n "$left" ]; then echo "Mesa can still answer for the GPU: $left"; exit 1; fi \
+ && bad=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' \
+      | awk '$1 == "ii" && $2 ~ /^(mesa-vulkan-drivers|libosmesa6|libgl1-amber-dri)$/ {print $2}' | tr '\n' ' ') \
+ && if [ -n "$bad" ]; then echo "software GL/Vulkan drivers in the image: $bad"; exit 1; fi \
+ && dpkg-divert --list | grep mesa-disabled \
+ && echo "Mesa can't answer for the GPU: no Mesa EGL/GLX entry point, no EGL vendor file, no Vulkan ICD"
+
+# The build fails unless every library Blender, its bundled libraries, ffmpeg and ffprobe link to is there, and
+# unless `blender --version` says Blender 5.2.3 (5.2 is an LTS series: "Blender 5.2.3 LTS") and ffmpeg runs.
+# The one library allowed missing is the NVIDIA driver's libcuda.so.1 (the container runtime brings it), which
+# Open Image Denoise's CUDA module links to. (The Dockerfile's image also lets AMD's HIP and Intel's Level Zero
+# loaders be missing; nothing here links to them any more.)
+RUN ln -s /opt/blender/blender /usr/local/bin/blender \
+ && missing=$( { ldd /opt/blender/blender; for f in /opt/blender/lib/*.so*; do LD_LIBRARY_PATH=/opt/blender/lib ldd "$f"; done; \
+                 for f in /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/lib/*.so*; do ldd "$f"; done; } 2>/dev/null \
+      | awk '/not found/ {print $1}' | sort -u | grep -vE '^libcuda\.so\.1$' | tr '\n' ' ' || true); \
+    if [ -n "$missing" ]; then echo "Blender or ffmpeg needs libraries the image doesn't have: $missing"; exit 1; fi; \
+    echo "Blender's and ffmpeg's libraries: all there"; \
+    version=$(blender --version 2>&1); first=$(grep -m1 '^Blender ' <<<"$version" || true); \
+    echo "$version"; \
+    case "$first" in \
+      "Blender ${BLENDER_VERSION}" | "Blender ${BLENDER_VERSION} "*) ;; \
+      *) echo "expected 'Blender ${BLENDER_VERSION}', got '${first:-nothing}'"; exit 1 ;; \
+    esac; \
+    [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && [ "$(command -v ffprobe)" = /usr/local/bin/ffprobe ] \
+      || { echo "ffmpeg or ffprobe isn't /usr/local/bin's"; exit 1; }; \
+    v=$(ffmpeg -hide_banner -version) && echo "${v%%$'\n'*}" && v=$(ffprobe -hide_banner -version) && echo "${v%%$'\n'*}"
+
+# runpodctl, checked the same way. It reads RUNPOD_API_KEY, which RunPod gives every pod (scoped to that pod).
+RUN base="https://github.com/runpod/runpodctl/releases/download/v${RUNPODCTL_VERSION}"; \
+    curl -fsSL --retry 5 --retry-all-errors -o /tmp/runpodctl.sums "$base/checksums_${RUNPODCTL_VERSION}_sha256.txt" \
+ && published=$(awk '$2 == "runpodctl-linux-amd64" {print $1}' /tmp/runpodctl.sums) \
+ && if [ "$published" != "$RUNPODCTL_SHA256" ]; then \
+      echo "checksums_${RUNPODCTL_VERSION}_sha256.txt says '${published:-nothing}', the Dockerfile pins $RUNPODCTL_SHA256"; exit 1; \
+    fi \
+ && curl -fsSL --retry 5 --retry-all-errors -o /usr/local/bin/runpodctl "$base/runpodctl-linux-amd64" \
+ && echo "${RUNPODCTL_SHA256}  /usr/local/bin/runpodctl" | sha256sum -c - \
+ && chmod 755 /usr/local/bin/runpodctl \
+ && rm -f /tmp/runpodctl.sums \
+ && HOME=/tmp/runpodctl-home RUNPOD_NO_UPDATE_CHECK=1 runpodctl version \
+ && rm -rf /tmp/runpodctl-home
+
+COPY --chmod=755 bin/ac-start bin/ac-watchdog bin/ac-selftest bin/ac-nvidia-files /usr/local/bin/
+COPY --chmod=644 sshd/autocontent.conf /etc/ssh/sshd_config.d/autocontent.conf
+COPY --chmod=644 README.md LICENSE NOTICE /usr/share/doc/autocontent-render/
+RUN mkdir -p /root/ac /run/sshd && chmod 700 /root
+
+ENV NVIDIA_DRIVER_CAPABILITIES=all \
+    NVIDIA_VISIBLE_DEVICES=all
+
+LABEL org.opencontainers.image.title="autocontent-render" \
+      org.opencontainers.image.source="https://github.com/lourxd/autocontent-render-image" \
+      org.opencontainers.image.url="https://github.com/lourxd/autocontent-render-image" \
+      org.opencontainers.image.version="blender-5.2.3-slim" \
+      org.opencontainers.image.description="Auto Content's cloud render machine, slim: Blender 5.2.3 for headless EEVEE on NVIDIA GPUs (without Cycles' GPU kernels or translations), ffmpeg 6.1.4 with libx264, Python 3, sshd with key-only root login, and a watchdog that ends the RunPod pod when the Mac stops checking in. Blender is GPL-3.0-or-later; its source: https://download.blender.org/source/blender-5.2.3.tar.xz. ffmpeg is GPL-2.0-or-later; its source: https://ffmpeg.org/releases/ffmpeg-6.1.4.tar.xz. Every component's licence: /usr/share/doc/autocontent-render/NOTICE." \
+      org.opencontainers.image.licenses="MIT AND GPL-3.0-or-later AND GPL-2.0-or-later"
+
+WORKDIR /root
+EXPOSE 22
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ac-start"]

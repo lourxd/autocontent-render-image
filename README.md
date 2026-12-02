@@ -35,6 +35,27 @@ file or Vulkan ICD is left; the NVIDIA runtime brings NVIDIA's own when the pod 
 Blender's and Ubuntu's either: projects that draw their text inside Blender (`text: blender`) render on the Mac; the
 cloud takes `text: mograph` projects, whose captions the Mac burns in.
 
+## The slim image: `blender-5.2.3-slim`
+
+```
+ghcr.io/lourxd/autocontent-render:blender-5.2.3-slim     linux/amd64     (Dockerfile.slim, branch slim)
+```
+
+The same machine, much smaller, so a pod pulls and starts it sooner. It renders the same: the same Blender build and
+the same libx264, the same scripts, sshd, watchdog, self-test and Mesa diversions. What differs:
+
+| | |
+|---|---|
+| Blender 5.2.3 | without what EEVEE never loads: Cycles' GPU kernels (CUDA cubins, OptiX/CUDA PTX, HIP fatbins, HIP RT), Open Image Denoise's AMD and Intel modules, the SYCL runtime's Level Zero adapter, the two static `libpython3.13.a` and the interface translations. Everything the `blender` binary links to stays (it links the oneAPI kernel library, HIP RT and SYCL itself), and so do Blender's Python modules, fonts, colour management and assets. The Cycles add-on stays enabled; it can only render on the CPU. |
+| ffmpeg 6.1.4 | built from ffmpeg.org's source (pinned by SHA-256) with every native codec, format and filter, Ubuntu's libx264 and zlib, and nothing else; `ffmpeg` and `ffprobe` in `/usr/local/bin`. It replaces Ubuntu's ffmpeg 6.1.1 and the ~150 libraries it pulled in. |
+| layers | Blender first, then ffmpeg (both `COPY --link` from build stages), then Ubuntu's packages, then the small ones; pushed zstd-compressed with OCI media types (pulling needs Docker 23 or containerd 1.5 or newer). |
+
+The build prints the size of each removal. The workflow builds it on every push to the `slim` branch and pushes
+the one tag `blender-5.2.3-slim` (never `blender-5.2.3` or `latest`), after the same tests as the full image, and
+writes each layer's compressed size in the run's summary. Then, as evidence beyond the tests, it renders
+`ac-selftest`'s EEVEE frame on Mesa's software OpenGL in both images (`tests/eevee-software.sh`: a throwaway
+container puts Mesa's EGL back for itself) and checks the two pictures are the same.
+
 ## Running it
 
 On RunPod: a pod with this image, TCP port 22 exposed, a container disk (60 GB is plenty; no volume needed), and

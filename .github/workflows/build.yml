@@ -1,11 +1,14 @@
-# Builds ghcr.io/lourxd/autocontent-render for linux/amd64, tests it, and pushes it: on main and on v* tags (tags
-# blender-<version>, latest, blender-<version>-<commit>, and the git tag's name). Pull requests build and test only.
+# Builds ghcr.io/lourxd/autocontent-render for linux/amd64, tests it, and pushes it. Two images, one per ref:
+#   - Dockerfile, on main and on v* tags: tags blender-<version>, latest, blender-<version>-<commit>, and the git
+#     tag's name, gzip layers (docker push). Pull requests build and test it only.
+#   - Dockerfile.slim, on the slim branch: the one tag blender-<version>-slim, zstd layers (pushed by buildx from the
+#     build the tests ran on). It never touches blender-<version> or latest.
 # Nothing is pushed unless every test passed. The only credential is the workflow's own GITHUB_TOKEN.
 name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, slim]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -25,35 +28,59 @@ env:
 jobs:
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Which image
+        id: which
+        run: |
+          blender=$(sed -n 's/^ARG BLENDER_VERSION=//p' Dockerfile)
+          if [ "$GITHUB_REF" = refs/heads/slim ]; then
+            { echo "variant=slim"; echo "dockerfile=Dockerfile.slim"; echo "tag=blender-$blender-slim"; } >> "$GITHUB_OUTPUT"
+          else
+            { echo "variant=full"; echo "dockerfile=Dockerfile"; } >> "$GITHUB_OUTPUT"
+          fi
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Check the scripts
         run: |
-          scripts=(bin/ac-start bin/ac-watchdog bin/ac-nvidia-files tests/smoke.sh tests/inside-image.sh tests/container.sh)
+          scripts=(bin/ac-start bin/ac-watchdog bin/ac-nvidia-files tests/smoke.sh tests/inside-image.sh tests/container.sh
+            tests/eevee-software.sh)
           for f in "${scripts[@]}"; do bash -n "$f"; done
           python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/ac-selftest tests/fake_runpod.py
           command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
           shellcheck --version | sed -n 2p
           shellcheck "${scripts[@]}"
 
+      # The slim image is built by a docker-container builder: only it can push zstd layers. --load hands the image to
+      # Docker for the tests; the push step builds it again from this builder's cache.
       - name: Build
+        env:
+          VARIANT: ${{ steps.which.outputs.variant }}
+          DOCKERFILE: ${{ steps.which.outputs.dockerfile }}
+          CREATED: ${{ steps.which.outputs.created }}
         run: |
-          docker buildx build --load --pull --provenance=false --sbom=false --platform linux/amd64 \
+          builder=()
+          if [ "$VARIANT" = slim ]; then
+            docker buildx create --name zstd --driver docker-container >/dev/null
+            builder=(--builder zstd)
+          fi
+          docker buildx build "${builder[@]}" --load --pull --provenance=false --sbom=false --platform linux/amd64 \
+            -f "$DOCKERFILE" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.created=$CREATED" \
             -t "$TEST_TAG" .
           docker image inspect -f '{{.Size}}' "$TEST_TAG" | awk '{printf "image size, uncompressed: %.0f MB\n", $1 / 1e6}'
 
-      - name: Smoke tests (blender --version, python3 yaml, ffmpeg -version, sshd -t, ...)
+      - name: Smoke tests (blender --version, Blender's imports, ldd, python3 yaml, the pipeline's ffmpeg, sshd -t, ...)
         run: tests/smoke.sh "$TEST_TAG"
 
       - name: Container tests (sshd, ready, watchdog)
         run: tests/container.sh "$TEST_TAG"
 
       - name: Push to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.which.outputs.variant == 'full'
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -83,3 +110,58 @@ jobs:
             echo "- size: $((compressed / 1000000)) MB compressed (what a pod downloads), $((uncompressed / 1000000)) MB unpacked"
             echo "- pull: \`docker pull $IMAGE@$digest\`"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The tested build again, from the builder's cache, with every layer recompressed as zstd (OCI media types).
+      - name: Push the slim image to GHCR (zstd)
+        if: github.event_name != 'pull_request' && steps.which.outputs.variant == 'slim'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERFILE: ${{ steps.which.outputs.dockerfile }}
+          CREATED: ${{ steps.which.outputs.created }}
+          TAG: ${{ steps.which.outputs.tag }}
+        run: |
+          case "$TAG" in blender-*-slim) ;; *) echo "refusing to push '$TAG': this branch pushes blender-<version>-slim only"; exit 1 ;; esac
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --builder zstd --provenance=false --sbom=false --platform linux/amd64 \
+            -f "$DOCKERFILE" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.created=$CREATED" \
+            --output "type=image,name=$IMAGE:$TAG,push=true,compression=zstd,compression-level=19,force-compression=true,oci-mediatypes=true" \
+            --metadata-file meta.json .
+          digest=$(jq -r '."containerimage.digest"' meta.json)
+          manifest=$(docker buildx imagetools inspect --raw "$IMAGE@$digest")
+          config=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image}}')
+          uncompressed=$(docker image inspect -f '{{.Size}}' "$TEST_TAG")
+          # The full image's layers, to compare (its tag only read, never written).
+          full=$(docker buildx imagetools inspect --raw "$IMAGE:blender-5.2.3")
+          if jq -e '.manifests' >/dev/null <<<"$full"; then
+            amd64=$(jq -r 'first(.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")) | .digest' <<<"$full")
+            full=$(docker buildx imagetools inspect --raw "$IMAGE@$amd64")
+          fi
+          {
+            echo "### $IMAGE:$TAG"
+            echo
+            echo "- digest: \`$digest\`"
+            echo "- size: $(jq '[.layers[].size] | add / 1000000 | floor' <<<"$manifest") MB compressed (zstd, what a pod downloads), $((uncompressed / 1000000)) MB unpacked"
+            echo "- blender-5.2.3 (for comparison): $(jq '[.layers[].size] | add / 1000000 | floor' <<<"$full") MB compressed (gzip), $(jq '.layers | length' <<<"$full") layers"
+            echo "- pull: \`docker pull $IMAGE@$digest\`"
+            echo
+            echo "| layer | compressed | media type | made by |"
+            echo "|---:|---:|---|---|"
+            jq -r --argjson config "$config" '
+              [$config.history[] | select(.empty_layer != true) | .created_by] as $by
+              | .layers | to_entries[]
+              | "| \(.key + 1) | \((.value.size / 1e5 | floor) / 10) MB | \(.value.mediaType | split(".") | last) | `\(($by[.key] // "?") | gsub("\\|"; "/") | gsub("\\s+"; " ") | .[0:110])` |"' <<<"$manifest" || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Evidence on top of the tests, after the push: GitHub's runners have no GPU, so this renders the self-test's
+      # EEVEE frame on Mesa's software OpenGL in the slim image and in blender-5.2.3, and compares the two pictures.
+      - name: EEVEE on software OpenGL, slim against blender-5.2.3
+        if: steps.which.outputs.variant == 'slim'
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          docker pull -q "$IMAGE:blender-5.2.3"
+          tests/eevee-software.sh "$TEST_TAG" "$IMAGE:blender-5.2.3" | tee eevee.log
+          { echo; echo "#### EEVEE on software OpenGL"; echo; echo '```'; cat eevee.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
