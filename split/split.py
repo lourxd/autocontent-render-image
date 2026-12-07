@@ -11,7 +11,8 @@ the one layer did. The script checks that before it writes anything:
   - every entry is in exactly one part, but for directories, which are in each part below them, byte-identical;
   - each part, read back, has the entries it should, with the same header and data hashes.
 
-  split/split.py <out-dir>        writes an OCI image layout to <out-dir> (index.json: the one manifest, tagged)
+  split/split.py <out-dir>        writes an OCI image layout to <out-dir> (index.json: the one manifest, tagged),
+                                  with a manifest.json for `docker load`
 
 Reads the slim image anonymously from ghcr.io. Pushes nothing.
 """
@@ -190,6 +191,11 @@ def main():
         json.dump({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
             {"mediaType": manifest["mediaType"], "digest": digest, "size": len(manifest_new),
              "annotations": {"org.opencontainers.image.ref.name": TAG}}]}, f, indent=2)
+
+    # For `docker load` (Docker before 25 reads only this, not index.json): the same config and layer blobs.
+    with open(os.path.join(out_dir, "manifest.json"), "w") as f:
+        json.dump([{"Config": "blobs/sha256/" + manifest["config"]["digest"][7:], "RepoTags": [],
+                    "Layers": ["blobs/sha256/" + l["digest"][7:] for l in manifest["layers"]]}], f, indent=2)
 
     print(f"source: ghcr.io/{REPO}@{SOURCE} ({SOURCE_TAG})")
     print(f"Blender layer {layer['digest']}: {layer['size'] / 1e6:.1f} MB zstd, {len(tar) / 1e6:.1f} MB tar, "

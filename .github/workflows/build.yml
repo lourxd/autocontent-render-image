@@ -84,8 +84,9 @@ jobs:
       - name: Split the slim image's Blender layer
         if: steps.which.outputs.variant == 'split'
         run: |
+          set -o pipefail
           python3 split/split.py layout | tee split.log
-          tar -C layout -cf split.tar oci-layout index.json blobs
+          tar -C layout -cf split.tar oci-layout index.json manifest.json blobs
           loaded=$(docker load -i split.tar | tee /dev/stderr)
           id=$(sed -n 's/^Loaded image ID: //p; s/^Loaded image: //p' <<<"$loaded" | tail -n 1)
           [ -n "$id" ] || { echo "docker load named no image"; exit 1; }
@@ -99,6 +100,7 @@ jobs:
       - name: The same files as blender-5.2.3-slim
         if: steps.which.outputs.variant == 'split'
         run: |
+          set -o pipefail
           source=$(sed -n 's/^SOURCE = "\(sha256:[0-9a-f]*\)"$/\1/p' split/split.py)
           docker pull -q "$IMAGE@$source"
           for i in split slim; do
@@ -203,6 +205,7 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.which.outputs.tag }}
         run: |
+          set -o pipefail
           case "$TAG" in blender-*-split) ;; *) echo "refusing to push '$TAG': this branch pushes blender-<version>-split only"; exit 1 ;; esac
           [ "$TAG" = "$(sed -n 's/^TAG = "\(.*\)"$/\1/p' split/split.py)" ] || { echo "split.py's tag isn't $TAG"; exit 1; }
           command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
